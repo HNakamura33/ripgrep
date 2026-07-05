@@ -1753,8 +1753,19 @@ impl<'s> Worker<'s> {
         if self.follow_links && is_symlink {
             let path = dent.path().to_path_buf();
             dent = match DirEntryRaw::from_path(depth, path, true) {
-                Ok(dent) => DirEntry::new_raw(dent, None),
+                Ok(resolved) => DirEntry::new_raw(resolved, None),
                 Err(err) => {
+                    // Resolving the symlink failed, e.g. because it's
+                    // broken/dangling. Before surfacing that as an error,
+                    // check whether the ignore rules would have skipped
+                    // this entry anyway (judged by the pre-resolution,
+                    // symlink-typed entry). If so, the ignore rules take
+                    // precedence and we skip silently instead of
+                    // reporting a stat error for a path the caller never
+                    // asked to see.
+                    if should_skip_entry(ig, &dent) {
+                        return WalkState::Continue;
+                    }
                     return self.visitor.visit(Err(err));
                 }
             };
@@ -2128,6 +2139,30 @@ mod tests {
         dents.to_vec()
     }
 
+    /// Like `walk_collect_entries_parallel`, but also returns the number of
+    /// errors reported by the walk.
+    fn walk_collect_parallel_with_errs(
+        builder: &WalkBuilder,
+    ) -> (Vec<DirEntry>, usize) {
+        let dents = Arc::new(Mutex::new(vec![]));
+        let errs = Arc::new(Mutex::new(0usize));
+        builder.build_parallel().run(|| {
+            let dents = dents.clone();
+            let errs = errs.clone();
+            Box::new(move |result| {
+                match result {
+                    Ok(dent) => dents.lock().unwrap().push(dent),
+                    Err(_) => *errs.lock().unwrap() += 1,
+                }
+                WalkState::Continue
+            })
+        });
+
+        let dents = dents.lock().unwrap().to_vec();
+        let errs = *errs.lock().unwrap();
+        (dents, errs)
+    }
+
     fn mkpaths(paths: &[&str]) -> Vec<String> {
         let mut paths: Vec<_> = paths.iter().map(|s| s.to_string()).collect();
         paths.sort();
@@ -2415,6 +2450,36 @@ mod tests {
         let mut builder = WalkBuilder::new(td.path());
         assert_paths(td.path(), &builder, &["a", "a/b", "a/b/c"]);
         assert_paths(td.path(), &builder.follow_links(true), &["a", "a/b"]);
+    }
+
+    // Regression test for https://github.com/BurntSushi/ripgrep/issues/2552
+    //
+    // When follow_links is enabled, the parallel walker resolves a
+    // symlink's target before deciding whether to descend into it. If the
+    // symlink is broken (its target doesn't exist), that resolution fails
+    // with a stat error. But if the ignore rules would have skipped this
+    // symlink anyway, the ignore rules must take precedence: the walker
+    // should skip it silently rather than report the stat error.
+    #[cfg(unix)] // because symlinks on windows are weird
+    #[test]
+    fn ignored_broken_symlink_is_skipped_not_errored() {
+        let td = tmpdir();
+        mkdirp(td.path().join(".git"));
+        wfile(td.path().join(".gitignore"), "broken");
+        symlink(td.path().join("does-not-exist"), td.path().join("broken"));
+
+        let mut builder = WalkBuilder::new(td.path());
+        builder.follow_links(true);
+
+        let (dents, errs) = walk_collect_parallel_with_errs(&builder);
+        assert_eq!(
+            errs, 0,
+            "ignored broken symlink should not produce an error"
+        );
+        let saw_broken = dents.iter().any(|d| {
+            d.path().strip_prefix(td.path()).unwrap() == Path::new("broken")
+        });
+        assert!(!saw_broken, "ignored broken symlink should not be yielded");
     }
 
     // It's a little tricky to test the 'same_file_system' option since
