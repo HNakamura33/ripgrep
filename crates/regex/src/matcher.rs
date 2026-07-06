@@ -633,6 +633,34 @@ mod tests {
         assert!(!matcher.is_match(b"ABC").unwrap());
     }
 
+    // Regression test for a single pattern using extended syntax (?x) with
+    // a trailing `#` comment. Previously, a lone pattern was always wrapped
+    // in a non-capturing group (e.g. `(?:<pattern>)`), which caused the `#`
+    // comment to swallow the closing paren and produce an "unclosed group"
+    // parse error. See: https://github.com/BurntSushi/ripgrep/issues/2677
+    #[test]
+    fn regression_2677_extended_syntax_comment() {
+        let matcher = RegexMatcherBuilder::new()
+            .ignore_whitespace(true)
+            .build(r"(?x)\d+ #extract digits")
+            .unwrap();
+        assert!(matcher.is_match(b"fig a#b 123").unwrap());
+    }
+
+    // Ensure that combining multiple patterns into an alternation is
+    // unaffected by the single-pattern fix above: each pattern is still
+    // wrapped in a non-capturing group and joined with `|`.
+    #[test]
+    fn regression_2677_multi_pattern_alternation_unaffected() {
+        let matcher = RegexMatcherBuilder::new()
+            .build_many(&[r"abc|def", r"xyz"])
+            .unwrap();
+        assert!(matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"def").unwrap());
+        assert!(matcher.is_match(b"xyz").unwrap());
+        assert!(!matcher.is_match(b"nope").unwrap());
+    }
+
     // Test that finding candidate lines works as expected.
     // FIXME: Re-enable this test once inner literal extraction works.
     #[test]
