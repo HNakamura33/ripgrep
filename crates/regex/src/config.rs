@@ -182,19 +182,47 @@ impl ConfiguredHIR {
             let mut alts = vec![];
             for p in patterns.iter() {
                 alts.push(if config.fixed_strings {
-                    format!("(?:{})", regex_syntax::escape(p.as_ref()))
+                    regex_syntax::escape(p.as_ref())
                 } else {
-                    format!("(?:{})", p.as_ref())
+                    p.as_ref().to_string()
                 });
             }
-            let pattern = alts.join("|");
-            let ast = ast::parse::ParserBuilder::new()
+            let mut parser = ast::parse::ParserBuilder::new()
                 .nest_limit(config.nest_limit)
                 .octal(config.octal)
                 .ignore_whitespace(config.ignore_whitespace)
-                .build()
-                .parse(&pattern)
-                .map_err(Error::generic)?;
+                .build();
+            // A lone pattern doesn't strictly need to be wrapped in a
+            // non-capturing group, since there's no alternation to combine
+            // it with. So we try parsing it as-is first. Wrapping
+            // unconditionally would break patterns that use `(?x)` with a
+            // trailing `#` comment, since the comment would swallow the
+            // closing paren we add. See:
+            // https://github.com/BurntSushi/ripgrep/issues/2677
+            //
+            // But some patterns (e.g. `)(`) are only valid once wrapped, so
+            // if parsing the lone pattern on its own fails, we fall back to
+            // wrapping it, preserving that historical behavior.
+            let (pattern, ast) = if alts.len() == 1 {
+                let unwrapped = alts.into_iter().next().unwrap();
+                match parser.parse(&unwrapped) {
+                    Ok(ast) => (unwrapped, ast),
+                    Err(_) => {
+                        let wrapped = format!("(?:{unwrapped})");
+                        let ast =
+                            parser.parse(&wrapped).map_err(Error::generic)?;
+                        (wrapped, ast)
+                    }
+                }
+            } else {
+                let pattern = alts
+                    .into_iter()
+                    .map(|p| format!("(?:{p})"))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let ast = parser.parse(&pattern).map_err(Error::generic)?;
+                (pattern, ast)
+            };
             let analysis = AstAnalysis::from_ast(&ast);
             let mut hir = hir::translate::TranslatorBuilder::new()
                 .utf8(false)
